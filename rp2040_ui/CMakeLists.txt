@@ -1,3 +1,17 @@
+# == DO NOT EDIT THE FOLLOWING LINES for the Raspberry Pi Pico VS Code Extension to work ==
+if(WIN32)
+    set(USERHOME $ENV{USERPROFILE})
+else()
+    set(USERHOME $ENV{HOME})
+endif()
+set(sdkVersion 2.3.1)
+set(toolchainVersion 14_2_Rel1)
+set(picotoolVersion 2.3.1)
+set(picoVscode ${USERHOME}/.pico-sdk/cmake/pico-vscode.cmake)
+if (EXISTS ${picoVscode})
+    include(${picoVscode})
+endif()
+# ====================================================================================
 cmake_minimum_required(VERSION 3.13)
 
 set(CMAKE_C_STANDARD 11)
@@ -6,32 +20,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# == DO NOT EDIT THE FOLLOWING LINES for the Raspberry Pi Pico VS Code Extension to work ==
-if(WIN32)
-    set(USERHOME $ENV{USERPROFILE})
-else()
-    set(USERHOME $ENV{HOME})
-endif()
-set(sdkVersion 2.1.1)
-set(toolchainVersion 14_2_Rel1)
-set(picotoolVersion 2.1.1)
-set(picoVscode ${USERHOME}/.pico-sdk/cmake/pico-vscode.cmake)
-if(EXISTS ${picoVscode})
-    include(${picoVscode})
-endif()
-# ====================================================================================
-
 set(PICO_BOARD pico CACHE STRING "Board type")
 
-# Pull in Raspberry Pi Pico SDK (generated or located by the Pico VS Code Extension)
-if(EXISTS ${CMAKE_CURRENT_LIST_DIR}/pico_sdk_import.cmake)
-    include(pico_sdk_import.cmake)
-elseif(DEFINED ENV{PICO_SDK_PATH})
-    include($ENV{PICO_SDK_PATH}/external/pico_sdk_import.cmake)
-else()
-    message(FATAL_ERROR
-        "pico_sdk_import.cmake not found. Open this folder via the Raspberry Pi Pico VS Code Extension ('Import Project') or set PICO_SDK_PATH.")
-endif()
+include(pico_sdk_import.cmake)
 
 project(arranger_rp2040_ui C CXX ASM)
 
