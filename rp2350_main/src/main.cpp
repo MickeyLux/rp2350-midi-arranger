@@ -4,17 +4,26 @@
 #include "config/BoardConfig.hpp"
 #include "display/OledFramebuffer.hpp"
 #include "display/Ssd1309Driver.hpp"
+#include "midi/LockFreeRingBuffer.hpp"
 #include "midi/MidiSequencerEngine.hpp"
 #include "midi/UartMidiIn.hpp"
 #include "midi/UartMidiOut.hpp"
 #include "storage/SdStyleImporter.hpp"
 #include "ui_link/UiLinkHost.hpp"
 
+#if defined(ARRANGER_HW_BRINGUP) && ARRANGER_HW_BRINGUP
+#include "diagnostics/HardwareBringup.hpp"
+#endif
+
 namespace {
 
 arranger::midi::UartMidiOut g_midi_out{};
 arranger::midi::UartMidiIn g_midi_in{};
 arranger::midi::MidiSequencerEngine g_sequencer{};
+
+#if defined(ARRANGER_HW_BRINGUP) && ARRANGER_HW_BRINGUP
+arranger::midi::LockFreeRingBuffer<arranger::midi::InboundMidiMessage, 32> g_bringup_midi_in_log{};
+#endif
 
 void core1_entry() {
     // Core 1 handles Arranger UI state, SSD1309 OLED rendering,
@@ -29,12 +38,16 @@ void core1_entry() {
     oled.flush(framebuffer);
 
     sd_importer.init();
+    ui_link.init();
+    ui_link.request_sync();
+
+#if defined(ARRANGER_HW_BRINGUP) && ARRANGER_HW_BRINGUP
+    arranger::diagnostics::HardwareBringup::run_core1_bringup(
+        framebuffer, oled, sd_importer, ui_link, g_midi_out, g_bringup_midi_in_log);
+#else
     if (sd_importer.is_card_present()) {
         (void)sd_importer.mount();
     }
-
-    ui_link.init();
-    ui_link.request_sync();
 
     bool transport_playing = false;
     uint8_t led_mask = 0u;
@@ -68,6 +81,7 @@ void core1_entry() {
         }
         tight_loop_contents();
     }
+#endif
 }
 
 } // namespace
@@ -88,9 +102,13 @@ int main() {
     arranger::midi::InboundMidiMessage in_msg{};
     while (true) {
         while (g_midi_in.poll_message(in_msg)) {
+#if defined(ARRANGER_HW_BRINGUP) && ARRANGER_HW_BRINGUP
+            (void)g_bringup_midi_in_log.push(in_msg);
+#else
             if (g_midi_in.soft_thru_enabled()) {
                 (void)g_midi_out.send_message(in_msg.status, in_msg.data1, in_msg.data2, in_msg.length);
             }
+#endif
         }
         g_sequencer.step(time_us_64());
     }

@@ -18,6 +18,11 @@ add_executable(arranger_rp2350_main
     src/main.cpp
 )
 
+option(ARRANGER_HW_BRINGUP "Build RP2350 firmware with interactive hardware bring-up diagnostics" OFF)
+if (ARRANGER_HW_BRINGUP)
+    target_compile_definitions(arranger_rp2350_main PRIVATE ARRANGER_HW_BRINGUP=1)
+endif()
+
 pico_set_program_name(arranger_rp2350_main "arranger_rp2350_main")
 pico_set_program_version(arranger_rp2350_main "0.1.0")
 
