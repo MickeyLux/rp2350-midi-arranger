@@ -12,6 +12,9 @@
 #include "input/ShiftRegisterBus.hpp"
 #include "input/EncoderBank.hpp"
 #include "input/FootswitchHandler.hpp"
+#include "input/PanelButtonHandler.hpp"
+#include "ui_link/UiLinkClient.hpp"
+#include "ui_link/UiLinkHost.hpp"
 
 #define CHECK(expr)                                                                 \
     do {                                                                            \
@@ -349,6 +352,209 @@ int test_footswitch_handler() {
     return 0;
 }
 
+int test_panel_button_handler() {
+    using arranger::config::PanelButton;
+    using arranger::protocol::ButtonAction;
+    using arranger::ui::PanelButtonEvent;
+    using arranger::ui::PanelButtonHandler;
+
+    PanelButtonHandler handler;
+    handler.init();
+
+    auto bit_of = [](PanelButton btn) -> uint16_t {
+        return static_cast<uint16_t>(1u << static_cast<uint8_t>(btn));
+    };
+    auto poll_n = [&](uint16_t raw, uint32_t ms) {
+        for (uint32_t i = 0; i < ms; ++i) {
+            handler.poll_1ms(raw);
+        }
+    };
+
+    PanelButtonEvent ev{};
+
+    // 1. Debounce rejects glitches shorter than 10 ms
+    poll_n(bit_of(PanelButton::StartStop), 9u);
+    CHECK(handler.stable_mask() == 0u);
+    poll_n(0u, 1u);
+    poll_n(bit_of(PanelButton::StartStop), 9u);
+    CHECK(!handler.pop_event(ev));
+
+    // 2. Press, 600 ms long-hold (fired once), and release
+    handler.reset();
+    const uint16_t drums_push = bit_of(PanelButton::EncDrumsPush);
+    poll_n(drums_push, 10u); // stabilizes pressed -> Pressed event
+    CHECK(handler.is_pressed(PanelButton::EncDrumsPush));
+    CHECK(handler.pop_event(ev));
+    CHECK(ev.button_index == static_cast<uint8_t>(PanelButton::EncDrumsPush));
+    CHECK(ev.action == ButtonAction::Pressed);
+    CHECK(!ev.shift_held);
+    CHECK(!handler.pop_event(ev));
+
+    poll_n(drums_push, 599u); // elapsed = 599 ms -> no LongHold yet
+    CHECK(!handler.pop_event(ev));
+    poll_n(drums_push, 1u);   // elapsed = 600 ms -> LongHold fires
+    CHECK(handler.pop_event(ev));
+    CHECK(ev.button_index == static_cast<uint8_t>(PanelButton::EncDrumsPush));
+    CHECK(ev.action == ButtonAction::LongHold);
+    CHECK(!ev.shift_held);
+
+    poll_n(drums_push, 200u); // stays held -> LongHold must NOT re-fire
+    CHECK(!handler.pop_event(ev));
+
+    poll_n(0u, 10u); // debounced release -> Released event
+    CHECK(!handler.is_pressed(PanelButton::EncDrumsPush));
+    CHECK(handler.pop_event(ev));
+    CHECK(ev.button_index == static_cast<uint8_t>(PanelButton::EncDrumsPush));
+    CHECK(ev.action == ButtonAction::Released);
+    CHECK(!ev.shift_held);
+
+    // 3. ShiftMenu modifier tracking (including simultaneous press on same tick)
+    handler.reset();
+    const uint16_t shift_bit = bit_of(PanelButton::ShiftMenu);
+    const uint16_t fill1_bit = bit_of(PanelButton::Fill1);
+    const uint16_t combo = static_cast<uint16_t>(shift_bit | fill1_bit);
+
+    poll_n(combo, 10u); // Both ShiftMenu and Fill1 stabilize on the same tick
+    CHECK(handler.is_shift_held());
+    CHECK(handler.pending_event_count() == 2u);
+
+    // Fill1 (bit 4) comes before ShiftMenu (bit 7) in scan order; Fill1 must ALREADY see shift_held=true
+    CHECK(handler.pop_event(ev));
+    CHECK(ev.button_index == static_cast<uint8_t>(PanelButton::Fill1));
+    CHECK(ev.action == ButtonAction::Pressed);
+    CHECK(ev.shift_held);
+
+    // ShiftMenu's own event reports shift_held=false
+    CHECK(handler.pop_event(ev));
+    CHECK(ev.button_index == static_cast<uint8_t>(PanelButton::ShiftMenu));
+    CHECK(ev.action == ButtonAction::Pressed);
+    CHECK(!ev.shift_held);
+
+    // Release Fill1 while ShiftMenu remains held -> Released carries shift_held=true
+    poll_n(shift_bit, 10u);
+    CHECK(handler.pop_event(ev));
+    CHECK(ev.button_index == static_cast<uint8_t>(PanelButton::Fill1));
+    CHECK(ev.action == ButtonAction::Released);
+    CHECK(ev.shift_held);
+
+    // Release ShiftMenu
+    poll_n(0u, 10u);
+    CHECK(!handler.is_shift_held());
+    CHECK(handler.pop_event(ev));
+    CHECK(ev.button_index == static_cast<uint8_t>(PanelButton::ShiftMenu));
+    CHECK(ev.action == ButtonAction::Released);
+    CHECK(!ev.shift_held);
+    return 0;
+}
+
+int test_ui_protocol_and_link_loopback() {
+    using namespace arranger::protocol;
+    using arranger::ui::UiLinkClient;
+    using arranger::ui_link::UiLinkHost;
+
+    // 1. Over-length frame rejected by encoder and parser
+    UiFrame invalid{};
+    invalid.type = UiMsgType::Heartbeat;
+    invalid.length = static_cast<uint8_t>(UiFrameSpec::kMaxPayloadBytes + 1u);
+    std::array<uint8_t, UiFrameSpec::kMaxWireBytes> wire{};
+    CHECK(encode_frame(invalid, wire) == 0u);
+
+    UiFrameParser parser;
+    UiFrame parsed{};
+    // Leading noise + double sync byte (0xAA 0xAA 0x55) + invalid length (0x20)
+    const uint8_t bad_len_stream[] = {0x12u, 0xAAu, 0xAAu, 0x55u, 0x04u, 0x20u};
+    for (uint8_t b : bad_len_stream) {
+        CHECK(!parser.feed(b, parsed));
+    }
+    CHECK(parser.framing_errors() == 1u);
+
+    // 2. Payload containing sync bytes (0xAA, 0x55) parses cleanly
+    const UiFrame sync_payload = make_set_leds_frame(0xAAu, 0x55u);
+    const std::size_t sync_len = encode_frame(sync_payload, wire);
+    CHECK(sync_len == 7u);
+
+    bool got_frame = false;
+    for (std::size_t i = 0; i < sync_len; ++i) {
+        got_frame = parser.feed(wire[i], parsed);
+        CHECK((i + 1u < sync_len) ? !got_frame : got_frame);
+    }
+    uint8_t led_steady = 0u;
+    uint8_t led_blink = 0u;
+    CHECK(decode_set_leds(parsed, led_steady, led_blink));
+    CHECK(led_steady == 0xAAu && led_blink == 0x55u);
+
+    // 3. Corrupted CRC increments crc_errors() and recovers on next valid frame
+    wire[sync_len - 1u] ^= 0xFFu;
+    for (std::size_t i = 0; i < sync_len; ++i) {
+        CHECK(!parser.feed(wire[i], parsed));
+    }
+    CHECK(parser.crc_errors() == 1u);
+
+    // 4. Bidirectional UiLinkClient (RP2040) <-> UiLinkHost (RP2350) loopback
+    UiLinkClient client;
+    UiLinkHost host;
+    client.init();
+    host.init();
+
+    // Client -> Host: ButtonEvent, EncoderDelta (-3), FootswitchEvent (chord + hold), Heartbeat
+    client.send_button_event(11u, ButtonAction::LongHold, true);
+    client.send_encoder_delta(2u, -3);
+    client.send_footswitch_event(0b0011u, true);
+    client.send_heartbeat(42u, 0x1234u, 0x05u);
+
+    std::array<uint8_t, 128> bus_buf{};
+    const std::size_t c2h_bytes = client.drain_tx_bytes(bus_buf.data(), bus_buf.size());
+    CHECK(c2h_bytes > 0u);
+    CHECK(host.inject_rx_bytes(bus_buf.data(), c2h_bytes) == c2h_bytes);
+
+    UiFrame rx{};
+    uint8_t btn_idx = 0u;
+    ButtonAction btn_act = ButtonAction::Pressed;
+    bool btn_shift = false;
+    CHECK(host.poll_frame(rx));
+    CHECK(decode_button_event(rx, btn_idx, btn_act, btn_shift));
+    CHECK(btn_idx == 11u && btn_act == ButtonAction::LongHold && btn_shift);
+
+    uint8_t enc_idx = 0u;
+    int8_t enc_delta = 0;
+    CHECK(host.poll_frame(rx));
+    CHECK(decode_encoder_delta(rx, enc_idx, enc_delta));
+    CHECK(enc_idx == 2u && enc_delta == -3);
+
+    uint8_t fs_mask = 0u;
+    bool fs_hold = false;
+    CHECK(host.poll_frame(rx));
+    CHECK(decode_footswitch_event(rx, fs_mask, fs_hold));
+    CHECK(fs_mask == 0b0011u && fs_hold);
+
+    uint8_t hb_seq = 0u;
+    uint16_t hb_btns = 0u;
+    uint8_t hb_fs = 0u;
+    CHECK(host.poll_frame(rx));
+    CHECK(decode_heartbeat(rx, hb_seq, hb_btns, hb_fs));
+    CHECK(hb_seq == 42u && hb_btns == 0x1234u && hb_fs == 0x05u);
+    CHECK(!host.poll_frame(rx));
+    CHECK(host.crc_errors() == 0u && host.framing_errors() == 0u);
+
+    // Host -> Client: SetLeds + RequestSync
+    host.send_led_mask(0xA5u, 0x0Fu);
+    host.request_sync();
+
+    const std::size_t h2c_bytes = host.drain_tx_bytes(bus_buf.data(), bus_buf.size());
+    CHECK(h2c_bytes == 12u); // SetLeds (7 bytes) + RequestSync (5 bytes)
+    CHECK(client.inject_rx_bytes(bus_buf.data(), h2c_bytes) == h2c_bytes);
+
+    CHECK(client.poll_frame(rx));
+    CHECK(decode_set_leds(rx, led_steady, led_blink));
+    CHECK(led_steady == 0xA5u && led_blink == 0x0Fu);
+
+    CHECK(client.poll_frame(rx));
+    CHECK(rx.type == UiMsgType::RequestSync && rx.length == 0u);
+    CHECK(!client.poll_frame(rx));
+    CHECK(client.crc_errors() == 0u && client.framing_errors() == 0u);
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -359,6 +565,8 @@ int main() {
     if (test_shift_register_bus() != 0) return 1;
     if (test_encoder_bank() != 0) return 1;
     if (test_footswitch_handler() != 0) return 1;
+    if (test_panel_button_handler() != 0) return 1;
+    if (test_ui_protocol_and_link_loopback() != 0) return 1;
 
     std::printf("All RP2350 MIDI Arranger host unit tests PASSED!\n");
     return 0;

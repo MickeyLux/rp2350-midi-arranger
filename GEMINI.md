@@ -82,6 +82,6 @@ Custom standalone hardware **MIDI Arranger & Controller** (inspired by StyleDriv
 - [x] Finalized dual-MCU architecture, verified 100% THT netlist, BOM, KiCad footprints, and Option-B coordinates.
 - [x] Both `rp2350_main` and `rp2040_ui` compile to `.uf2` binaries; host test harness (`tests/test_main.cpp`) passing (`TempoAccumulator`, `DeliveryHeap`, `LockFreeRingBuffer`, `NoteTransposer`, `Crc32`, `SmfWriter`).
 - [x] **Next 1 (RP2040):** Integrate header-only UI drivers (`ShiftRegisterBus.hpp`, `EncoderBank.hpp`, `FootswitchHandler.hpp`) and add their unit tests to `tests/test_main.cpp`.
-- [ ] **Next 2 (Inter-MCU Link):** Implement `UiLinkClient` (RP2040) and `UiLinkHost` (RP2350), panel button debouncing (press/release/600 ms hold + shift modifier), and the 1 kHz main loop in `rp2040_ui/src/main.cpp`.
+- [x] **Next 2 (Inter-MCU Link):** Implement `UiLinkClient` (RP2040) and `UiLinkHost` (RP2350), panel button debouncing (press/release/600 ms hold + shift modifier), and the 1 kHz main loop in `rp2040_ui/src/main.cpp`.
 - [ ] **Next 3 (RP2350 Core):** Implement `SSD1309` SPI0 display driver, `YamahaStyParser` (SFF/CASM), Micro-SD FatFs integration, and real-time MIDI scheduler.
 - [ ] **Next 4 (Hardware):** Draw schematic and 2-layer THT PCB in KiCad (`hardware/kicad/`).
