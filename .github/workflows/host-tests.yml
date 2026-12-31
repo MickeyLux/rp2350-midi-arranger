@@ -1,0 +1,19 @@
+name: Host C++17 Unit Tests
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main, develop ]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S tests -B build/tests
+      - name: Build
+        run: cmake --build build/tests
+      - name: Test
+        run: ctest --test-dir build/tests --output-on-failure

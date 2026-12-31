@@ -1,0 +1,22 @@
+# Build directories
+build/
+**/build/
+out/
+cmake-build-*/
+
+# Pico SDK / Binary outputs
+*.uf2
+*.elf
+*.bin
+*.hex
+*.dis
+*.map
+pico_sdk_import.cmake
+
+# IDE & OS
+.vscode/
+**/.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp

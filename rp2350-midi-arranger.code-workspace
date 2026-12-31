@@ -1,0 +1,33 @@
+{
+  "folders": [
+    {
+      "name": "RP2350 Mainboard (Pico 2)",
+      "path": "rp2350_main"
+    },
+    {
+      "name": "RP2040 UI Controller (Pico)",
+      "path": "rp2040_ui"
+    },
+    {
+      "name": "Shared (BoardConfig & Protocol)",
+      "path": "shared"
+    },
+    {
+      "name": "Host Unit Tests (C++17)",
+      "path": "tests"
+    },
+    {
+      "name": "Docs & Hardware",
+      "path": "docs"
+    },
+    {
+      "name": "Hardware (KiCad & Frontpanel)",
+      "path": "hardware"
+    }
+  ],
+  "settings": {
+    "files.associations": {
+      "*.hpp": "cpp"
+    }
+  }
+}
