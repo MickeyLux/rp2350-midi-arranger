@@ -6,10 +6,17 @@
 #include "midi/DeliveryHeap.hpp"
 #include "midi/LockFreeRingBuffer.hpp"
 #include "midi/ActiveNoteTracker.hpp"
+#include "midi/Humanizer.hpp"
+#include "midi/UartMidiOut.hpp"
+#include "midi/UartMidiIn.hpp"
+#include "midi/MidiSequencerEngine.hpp"
 #include "arranger/NoteTransposer.hpp"
 #include "storage/Crc32.hpp"
 #include "storage/SmfWriter.hpp"
+#include "storage/SmfParser.hpp"
+#include "storage/YamahaStyParser.hpp"
 #include "storage/SdCardSpi.hpp"
+#include "storage/Fat32Volume.hpp"
 #include "storage/SdStyleImporter.hpp"
 #include "display/OledFramebuffer.hpp"
 #include "display/Ssd1309Driver.hpp"
@@ -641,7 +648,7 @@ int test_oled_framebuffer_and_ssd1309() {
 }
 
 struct MockSdCard {
-    static constexpr std::size_t kSectorCount = 4u;
+    static constexpr std::size_t kSectorCount = 32u;
 
     bool is_sdhc = true;
     uint32_t acmd41_busy_polls = 2u;
@@ -913,17 +920,539 @@ int test_sd_card_spi() {
     CHECK(mock_sdsc.last_read_addr == 512u);
     CHECK(rx_sector == tx_sector);
 
-    // 5. SdStyleImporter mount/unmount lifecycle
+    // 5. SdStyleImporter init/unmount check (raw card without FAT32 rejects mount)
     SdStyleImporter importer;
     importer.init();
     MockSdCard mock_imp{};
     importer.sd_card().set_mock_transport(&MockSdCard::thunk, &mock_imp);
     importer.sd_card().set_mock_card_present(true);
     CHECK(importer.is_card_present());
+    CHECK(!importer.mount()); // Blank card has no FAT32 boot sector
+    CHECK(!importer.is_mounted());
+    return 0;
+}
+
+// Helper to build a compact synthetic Yamaha SFF1 or SFF2 .sty byte buffer for unit tests.
+std::size_t build_sample_sty(uint8_t* out, bool sff2) {
+    std::size_t pos = 0u;
+    auto push = [&](uint8_t b) { out[pos++] = b; };
+    auto push_str = [&](const char* s) {
+        while (*s != '\0') {
+            push(static_cast<uint8_t>(*s++));
+        }
+    };
+    auto push_be16 = [&](uint16_t v) {
+        push(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+        push(static_cast<uint8_t>(v & 0xFFu));
+    };
+    auto push_be32 = [&](uint32_t v) {
+        push(static_cast<uint8_t>((v >> 24u) & 0xFFu));
+        push(static_cast<uint8_t>((v >> 16u) & 0xFFu));
+        push(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+        push(static_cast<uint8_t>(v & 0xFFu));
+    };
+    auto push_vlq = [&](uint32_t v) {
+        uint8_t buf[4]{};
+        const std::size_t n = arranger::storage::SmfWriter::encode_vlq(v, buf);
+        for (std::size_t i = 0u; i < n; ++i) {
+            push(buf[i]);
+        }
+    };
+    auto push_meta_text = [&](uint32_t delta, uint8_t type, const char* txt) {
+        push_vlq(delta);
+        push(0xFFu);
+        push(type);
+        std::size_t len = 0u;
+        while (txt[len] != '\0') ++len;
+        push_vlq(static_cast<uint32_t>(len));
+        push_str(txt);
+    };
+
+    // 1. MThd: format 0, 1 track, 480 PPQN
+    push_str("MThd");
+    push_be32(6u);
+    push_be16(0u);
+    push_be16(1u);
+    push_be16(480u);
+
+    // 2. MTrk
+    push_str("MTrk");
+    const std::size_t trk_len_pos = pos;
+    push_be32(0u); // patched below
+    const std::size_t trk_body_start = pos;
+
+    push_meta_text(0u, 0x03u, "PopRock");
+    // Tempo: 128 BPM -> 60,000,000 / 128 = 468,750 us = 0x07270E
+    push_vlq(0u);
+    push(0xFFu); push(0x51u); push(0x03u);
+    push(0x07u); push(0x27u); push(0x0Eu);
+    // Time signature: 4/4
+    push_vlq(0u);
+    push(0xFFu); push(0x58u); push(0x04u);
+    push(0x04u); push(0x02u); push(0x18u); push(0x08u);
+
+    push_meta_text(0u, 0x06u, sff2 ? "SFF2" : "SFF1");
+    push_meta_text(0u, 0x06u, "SInt");
+
+    // Section Main A (starts at tick 0, length 960 ticks)
+    push_meta_text(0u, 0x06u, "Main A");
+    // Ch 10 (0x99) Kick note 36 at tick 0, gate 240
+    push_vlq(0u);   push(0x99u); push(36u); push(110u);
+    // Ch 11 (0x9A) Bass note 48 at tick 0, gate 480
+    push_vlq(0u);   push(0x9Au); push(48u); push(100u);
+    // Kick Note Off at tick 240 (0x89)
+    push_vlq(240u); push(0x89u); push(36u); push(0u);
+    // Bass Note Off at tick 480 (0x9A vel 0)
+    push_vlq(240u); push(0x9Au); push(48u); push(0u);
+
+    // Section Fill In AA at tick 960 (delta +480)
+    push_meta_text(480u, 0x06u, "Fill In AA");
+    push_vlq(0u);   push(0x99u); push(38u); push(120u);
+    push_vlq(480u); push(0x89u); push(38u); push(0u);
+
+    // End of Track
+    push_vlq(0u); push(0xFFu); push(0x2Fu); push(0x00u);
+
+    const uint32_t trk_len = static_cast<uint32_t>(pos - trk_body_start);
+    out[trk_len_pos + 0u] = static_cast<uint8_t>((trk_len >> 24u) & 0xFFu);
+    out[trk_len_pos + 1u] = static_cast<uint8_t>((trk_len >> 16u) & 0xFFu);
+    out[trk_len_pos + 2u] = static_cast<uint8_t>((trk_len >> 8u) & 0xFFu);
+    out[trk_len_pos + 3u] = static_cast<uint8_t>(trk_len & 0xFFu);
+
+    // 3. Trailing CASM -> CSEG -> (Ctab for SFF1 or Ctb2 for SFF2)
+    push_str("CASM");
+    const std::size_t casm_len_pos = pos;
+    push_be32(0u);
+    const std::size_t casm_start = pos;
+
+    push_str("CSEG");
+    const std::size_t cseg_len_pos = pos;
+    push_be32(0u);
+    const std::size_t cseg_start = pos;
+
+    if (!sff2) {
+        // SFF1 Ctab (25 bytes): Ch 11 (10) Bass -> RootTrans, BassOn, low=28, high=55, RTR=PitchShift
+        push_str("Ctab");
+        push_be32(25u);
+        push(10u); // source_channel = Ch 11 (0-based 10)
+        push_str("Bass    ");
+        push(10u); // dest_channel = Ch 11
+        push(1u);  // editable
+        push(0u); push(0u); // note mute
+        push(0u); push(0u); push(0u); push(0u); push(0u); // chord mute
+        push(0u);  // source_root = C
+        push(0u);  // source_chord = Maj
+        push(0u);  // NTR = RootTrans
+        push(3u);  // NTT = BassOn
+        push(55u); // note_high
+        push(28u); // note_low
+        push(1u);  // RTR = PitchShift
+    } else {
+        // SFF2 Ctb2 (44 bytes): Ch 15 (14) Phrase1 -> Acc3, Middle zone @ offset 28: Guitar, Melody, 48..84
+        push_str("Ctb2");
+        push_be32(44u);
+        push(14u); // source_channel = Ch 15 (0-based 14)
+        push_str("Phrase1 ");
+        push(14u); // dest_channel = Ch 15
+        push(1u);  // editable
+        push(0u); push(0u); // note mute
+        push(0u); push(0u); push(0u); push(0u); push(0u); // chord mute
+        push(48u); // middle_low_limit
+        push(84u); // middle_high_limit
+        // Low zone (8 bytes @ 20..27)
+        for (int i = 0; i < 8; ++i) push(0u);
+        // Middle zone (8 bytes @ 28..35)
+        push(2u);  // source_root = D
+        push(1u);  // source_chord
+        push(2u);  // NTR = Guitar
+        push(1u);  // NTT = Melody
+        push(84u); // note_high
+        push(48u); // note_low
+        push(3u);  // RTR = Retrigger
+        push(0u);  // special
+        // High zone (8 bytes @ 36..43)
+        for (int i = 0; i < 8; ++i) push(0u);
+    }
+
+    const uint32_t cseg_len = static_cast<uint32_t>(pos - cseg_start);
+    out[cseg_len_pos + 0u] = static_cast<uint8_t>((cseg_len >> 24u) & 0xFFu);
+    out[cseg_len_pos + 1u] = static_cast<uint8_t>((cseg_len >> 16u) & 0xFFu);
+    out[cseg_len_pos + 2u] = static_cast<uint8_t>((cseg_len >> 8u) & 0xFFu);
+    out[cseg_len_pos + 3u] = static_cast<uint8_t>(cseg_len & 0xFFu);
+
+    const uint32_t casm_len = static_cast<uint32_t>(pos - casm_start);
+    out[casm_len_pos + 0u] = static_cast<uint8_t>((casm_len >> 24u) & 0xFFu);
+    out[casm_len_pos + 1u] = static_cast<uint8_t>((casm_len >> 16u) & 0xFFu);
+    out[casm_len_pos + 2u] = static_cast<uint8_t>((casm_len >> 8u) & 0xFFu);
+    out[casm_len_pos + 3u] = static_cast<uint8_t>(casm_len & 0xFFu);
+
+    return pos;
+}
+
+int test_smf_and_yamaha_sty_parser() {
+    using namespace arranger::storage;
+
+    // 1. Verify Option-A channel -> 5-encoder TrackGroup mapping
+    CHECK(default_track_group_for_channel(8u) == TrackGroup::Drums);  // Ch 9
+    CHECK(default_track_group_for_channel(9u) == TrackGroup::Drums);  // Ch 10
+    CHECK(default_track_group_for_channel(10u) == TrackGroup::Bass);  // Ch 11
+    CHECK(default_track_group_for_channel(11u) == TrackGroup::Acc1);  // Ch 12
+    CHECK(default_track_group_for_channel(12u) == TrackGroup::Acc1);  // Ch 13
+    CHECK(default_track_group_for_channel(13u) == TrackGroup::Acc2);  // Ch 14
+    CHECK(default_track_group_for_channel(14u) == TrackGroup::Acc3);  // Ch 15
+    CHECK(default_track_group_for_channel(15u) == TrackGroup::Acc3);  // Ch 16
+
+    // 2. Parse SFF1 .sty (SMF0 + CASM/Ctab) with event extraction
+    std::array<uint8_t, 512> sty_buf{};
+    const std::size_t sff1_size = build_sample_sty(sty_buf.data(), false);
+
+    YamahaStyParser parser;
+    StyleHeader hdr{};
+    std::array<RamMidiEvent, 32> events{};
+    std::array<StyleSectionSlice, kStyleSectionCount> slices{};
+
+    const auto res1 = parser.parse(sty_buf.data(), sff1_size, hdr, events.data(), events.size(), &slices);
+    CHECK(res1.ok);
+    CHECK(!res1.is_sff2);
+    CHECK(res1.has_casm);
+    CHECK(res1.sections_found == 2u);
+    CHECK(res1.events_imported == 3u); // 2 notes in Main A + 1 note in Fill In AA
+    CHECK(hdr.ppqn == 480u);
+    CHECK(hdr.default_bpm == 128u);
+    CHECK(hdr.time_sig_num == 4u && hdr.time_sig_den == 4u);
+    CHECK(hdr.name[0] == 'P' && hdr.name[6] == 'k' && hdr.name[7] == '\0');
+    CHECK(hdr.crc32 != 0u);
+
+    const uint16_t main_a_bit = static_cast<uint16_t>(1u << static_cast<uint8_t>(StyleSectionId::MainA));
+    const uint16_t fill_aa_bit = static_cast<uint16_t>(1u << static_cast<uint8_t>(StyleSectionId::FillAA));
+    CHECK((hdr.section_mask & main_a_bit) != 0u);
+    CHECK((hdr.section_mask & fill_aa_bit) != 0u);
+
+    // Check CASM Ctab rule for Bass (slot 2 = Ch 11)
+    const auto& bass_rule = hdr.track_rules[2];
+    CHECK(bass_rule.source_channel == 10u && bass_rule.dest_channel == 10u);
+    CHECK(bass_rule.group == TrackGroup::Bass);
+    CHECK(bass_rule.ntr == NoteTranspositionRule::RootTrans);
+    CHECK(bass_rule.ntt == NoteTranspositionTable::BassOn);
+    CHECK(bass_rule.note_low == 28u && bass_rule.note_high == 55u);
+    CHECK(bass_rule.rtr == RetriggerRule::PitchShift);
+
+    // Check Main A slice & paired gate_ticks
+    const auto& main_a = slices[static_cast<std::size_t>(StyleSectionId::MainA)];
+    CHECK(main_a.event_offset == 0u && main_a.event_count == 2u && main_a.length_ticks == 960u);
+    CHECK(events[0].status == 0x99u && events[0].data1 == 36u && events[0].gate_ticks == 240u && events[0].track == 1u);
+    CHECK(events[1].status == 0x9Au && events[1].data1 == 48u && events[1].gate_ticks == 480u && events[1].track == 2u);
+
+    const auto& fill_aa = slices[static_cast<std::size_t>(StyleSectionId::FillAA)];
+    CHECK(fill_aa.event_offset == 2u && fill_aa.event_count == 1u && fill_aa.length_ticks == 480u);
+    CHECK(events[2].tick == 0u && events[2].data1 == 38u && events[2].gate_ticks == 480u);
+
+    // 3. Parse SFF2 .sty (CASM/Ctb2 Middle zone)
+    const std::size_t sff2_size = build_sample_sty(sty_buf.data(), true);
+    StyleHeader hdr2{};
+    const auto res2 = parser.parse(sty_buf.data(), sff2_size, hdr2);
+    CHECK(res2.ok);
+    CHECK(res2.is_sff2);
+    CHECK(res2.has_casm);
+    const auto& phr1_rule = hdr2.track_rules[6]; // slot 6 = Ch 15 (0-based 14)
+    CHECK(phr1_rule.dest_channel == 14u);
+    CHECK(phr1_rule.group == TrackGroup::Acc3);
+    CHECK(phr1_rule.source_root == 2u);
+    CHECK(phr1_rule.ntr == NoteTranspositionRule::Guitar);
+    CHECK(phr1_rule.ntt == NoteTranspositionTable::Melody);
+    CHECK(phr1_rule.note_low == 48u && phr1_rule.note_high == 84u);
+    CHECK(phr1_rule.rtr == RetriggerRule::Retrigger);
+    return 0;
+}
+
+void format_mock_fat32_disk(MockSdCard& disk, const uint8_t* sty_data, std::size_t sty_len) {
+    for (auto& sec : disk.sectors) {
+        sec.fill(0u);
+    }
+    auto wr16 = [](uint8_t* p, uint16_t v) {
+        p[0] = static_cast<uint8_t>(v & 0xFFu);
+        p[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+    };
+    auto wr32 = [](uint8_t* p, uint32_t v) {
+        p[0] = static_cast<uint8_t>(v & 0xFFu);
+        p[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+        p[2] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+        p[3] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+    };
+    auto set_fat = [&](uint32_t cl, uint32_t val) {
+        // FAT1 at LBA 3..4, FAT2 at LBA 5..6
+        const uint32_t sec_off = (cl * 4u) / 512u;
+        const std::size_t byte_off = static_cast<std::size_t>((cl * 4u) % 512u);
+        wr32(&disk.sectors[3u + sec_off][byte_off], val);
+        wr32(&disk.sectors[5u + sec_off][byte_off], val);
+    };
+
+    // LBA 0: MBR with 1 FAT32 LBA partition (type 0x0C) starting at LBA 1 (31 sectors)
+    disk.sectors[0][446u + 4u] = 0x0Cu;
+    wr32(&disk.sectors[0][446u + 8u], 1u);
+    wr32(&disk.sectors[0][446u + 12u], 31u);
+    disk.sectors[0][510] = 0x55u;
+    disk.sectors[0][511] = 0xAAu;
+
+    // LBA 1: FAT32 VBR (reserved=2 -> FAT1 @ LBA 3, FAT2 @ LBA 5, Data @ LBA 7, spc=1)
+    auto& vbr = disk.sectors[1];
+    wr16(&vbr[11], 512u); // bytes_per_sector
+    vbr[13] = 1u;         // sectors_per_cluster
+    wr16(&vbr[14], 2u);   // reserved_sectors
+    vbr[16] = 2u;         // num_fats
+    wr16(&vbr[17], 0u);   // root_entry_count (0 for FAT32)
+    wr16(&vbr[22], 0u);   // sectors_per_fat16 (0 for FAT32)
+    wr32(&vbr[32], 31u);  // total_sectors32
+    wr32(&vbr[36], 2u);   // sectors_per_fat32
+    wr32(&vbr[44], 2u);   // root_cluster = 2
+    vbr[510] = 0x55u;
+    vbr[511] = 0xAAu;
+
+    // FAT entries: cluster 0/1 reserved, cluster 2 = Root Dir, cluster 3 = STYLES dir,
+    // cluster 4 -> 5 = ROCK8BT.STY (2 clusters if > 512B, or 1 cluster)
+    set_fat(0u, 0x0FFF'FFF8u);
+    set_fat(1u, 0x0FFF'FFFFu);
+    set_fat(2u, 0x0FFF'FFFFu); // Root dir (LBA 7)
+    set_fat(3u, 0x0FFF'FFFFu); // STYLES subdir (LBA 8)
+    set_fat(4u, 5u);           // ROCK8BT.STY cluster 1 -> cluster 5
+    set_fat(5u, 0x0FFF'FFFFu); // ROCK8BT.STY cluster 2 (EOC)
+
+    // Root directory (LBA 7):
+    // Slot 0: Deleted entry (0xE5)
+    disk.sectors[7][0] = 0xE5u;
+    // Slot 1: LFN entry (attr 0x0F) - must be skipped
+    disk.sectors[7][32u + 0u] = 0x41u;
+    disk.sectors[7][32u + 11u] = 0x0Fu;
+    // Slot 2: STYLES subdirectory -> cluster 3
+    const char dir_name[12] = "STYLES     ";
+    for (std::size_t i = 0u; i < 11u; ++i) disk.sectors[7][64u + i] = static_cast<uint8_t>(dir_name[i]);
+    disk.sectors[7][64u + 11u] = 0x10u; // Directory attribute
+    wr16(&disk.sectors[7][64u + 26u], 3u);
+
+    // STYLES directory (LBA 8): Slot 0 = ROCK8BT.STY -> cluster 4
+    const char sty_name[12] = "ROCK8BT STY";
+    for (std::size_t i = 0u; i < 11u; ++i) disk.sectors[8][i] = static_cast<uint8_t>(sty_name[i]);
+    disk.sectors[8][11] = 0x20u; // Archive
+    wr16(&disk.sectors[8][26], 4u);
+    wr32(&disk.sectors[8][28], static_cast<uint32_t>(sty_len));
+
+    // Write STY file payload into cluster 4 (LBA 9) and cluster 5 (LBA 10)
+    for (std::size_t i = 0u; i < sty_len && i < 1024u; ++i) {
+        disk.sectors[9u + (i / 512u)][i % 512u] = sty_data[i];
+    }
+}
+
+int test_fat32_volume_and_importer() {
+    using namespace arranger::storage;
+
+    // Build a sample SFF1 style and pad it to 600 bytes to test 2-cluster FAT32 chain reads
+    std::array<uint8_t, 700> sty_file{};
+    const std::size_t raw_sty_len = build_sample_sty(sty_file.data(), false);
+    const std::size_t padded_sty_len = 600u;
+    CHECK(raw_sty_len < padded_sty_len);
+
+    MockSdCard disk{};
+    format_mock_fat32_disk(disk, sty_file.data(), padded_sty_len);
+
+    SdStyleImporter importer;
+    importer.init();
+    importer.sd_card().set_mock_transport(&MockSdCard::thunk, &disk);
+    importer.sd_card().set_mock_card_present(true);
+
     CHECK(importer.mount());
     CHECK(importer.is_mounted());
+    CHECK(importer.volume().root_cluster() == 2u);
+
+    // 1. Enumerate root directory (skips deleted & LFN entries, finds STYLES dir)
+    std::size_t root_count = 0u;
+    CHECK(importer.volume().list_root([&](const Fat32DirEntry& e) noexcept -> bool {
+        ++root_count;
+        return e.is_directory;
+    }));
+    CHECK(root_count == 1u);
+
+    // 2. Subdirectory lookup + multi-cluster style import directly from FAT32 SD
+    Fat32DirEntry sty_entry{};
+    CHECK(importer.volume().find_file("/STYLES/rock8bt.sty", sty_entry));
+    CHECK(Fat32Volume::has_extension(sty_entry.name, "sty"));
+    CHECK(sty_entry.file_size == padded_sty_len);
+
+    std::array<uint8_t, 1024> scratch{};
+    StyleHeader hdr{};
+    const auto parse_res = importer.import_style("/STYLES/ROCK8BT.STY", scratch.data(), scratch.size(), hdr);
+    CHECK(parse_res.ok);
+    CHECK(parse_res.has_casm);
+    CHECK(hdr.default_bpm == 128u);
+
+    // 3. Create new multi-cluster SysEx export file in root & read it back
+    std::array<uint8_t, 600> syx_tx{};
+    syx_tx[0] = 0xF0u;
+    for (std::size_t i = 1u; i < 599u; ++i) {
+        syx_tx[i] = static_cast<uint8_t>(i & 0x7Fu);
+    }
+    syx_tx[599] = 0xF7u;
+
+    CHECK(importer.save_root_file("DUMP01.SYX", syx_tx.data(), syx_tx.size()));
+    std::array<uint8_t, 600> syx_rx{};
+    std::size_t read_len = 0u;
+    CHECK(importer.load_file("DUMP01.SYX", syx_rx.data(), syx_rx.size(), read_len));
+    CHECK(read_len == syx_tx.size());
+    CHECK(syx_rx == syx_tx);
+
+    // 4. Overwrite existing file with shorter payload
+    const std::array<uint8_t, 5> syx_short = {0xF0u, 0x43u, 0x10u, 0x01u, 0xF7u};
+    CHECK(importer.save_root_file("DUMP01.SYX", syx_short.data(), syx_short.size()));
+    CHECK(importer.load_file("DUMP01.SYX", syx_rx.data(), syx_rx.size(), read_len));
+    CHECK(read_len == syx_short.size());
+    for (std::size_t i = 0u; i < syx_short.size(); ++i) {
+        CHECK(syx_rx[i] == syx_short[i]);
+    }
+
     importer.unmount();
     CHECK(!importer.is_mounted());
+    return 0;
+}
+
+int test_midi_uart_humanizer_and_sequencer() {
+    using namespace arranger::midi;
+    using namespace arranger::storage;
+
+    // 1. UartMidiOut: real-time priority over note bursts + Running Status
+    UartMidiOut midi_out;
+    midi_out.init();
+    CHECK(midi_out.send_message(0x90u, 60u, 100u, 3u));
+    CHECK(midi_out.send_message(0x90u, 64u, 110u, 3u)); // Running status omits second 0x90
+    CHECK(midi_out.send_realtime(0xF8u));               // Must jump ahead of normal queue
+    midi_out.flush();
+
+    std::array<uint8_t, 16> tx_bytes{};
+    std::size_t tx_n = 0u;
+    while (tx_n < tx_bytes.size() && midi_out.pop_host_tx_byte(tx_bytes[tx_n])) {
+        ++tx_n;
+    }
+    CHECK(tx_n == 6u);
+    CHECK(tx_bytes[0] == 0xF8u); // Real-time first!
+    CHECK(tx_bytes[1] == 0x90u && tx_bytes[2] == 60u && tx_bytes[3] == 100u);
+    CHECK(tx_bytes[4] == 64u && tx_bytes[5] == 110u);
+
+    // 2. UartMidiIn: Running Status with interleaved 0xF8 + SysEx capture
+    UartMidiIn midi_in;
+    midi_in.init();
+    midi_in.set_sysex_capture_enabled(true);
+
+    InboundMidiMessage msg{};
+    const uint8_t in_stream[] = {0x90u, 60u, 0xF8u, 100u, 64u, 90u, 0xF0u, 0x43u, 0x10u, 0xF7u};
+    int decoded_msgs = 0;
+    for (uint8_t b : in_stream) {
+        if (midi_in.feed_byte(b, msg)) {
+            ++decoded_msgs;
+            if (decoded_msgs == 1) {
+                CHECK(msg.status == 0x90u && msg.data1 == 60u && msg.data2 == 100u);
+            } else if (decoded_msgs == 2) {
+                CHECK(msg.status == 0x90u && msg.data1 == 64u && msg.data2 == 90u);
+            }
+        }
+    }
+    CHECK(decoded_msgs == 2);
+    uint8_t rt = 0u;
+    CHECK(midi_in.pop_realtime(rt) && rt == 0xF8u);
+    uint8_t sx = 0u;
+    CHECK(midi_in.pop_sysex_byte(sx) && sx == 0xF0u);
+    CHECK(midi_in.pop_sysex_byte(sx) && sx == 0x43u);
+    CHECK(midi_in.pop_sysex_byte(sx) && sx == 0x10u);
+    CHECK(midi_in.pop_sysex_byte(sx) && sx == 0xF7u);
+
+    // 3. Humanizer determinism & velocity/timing clamping
+    Humanizer hum;
+    hum.seed(12345u);
+    HumanizeTrackConfig hcfg{};
+    hcfg.enabled = true;
+    hcfg.max_timing_jitter_us = 4'000;
+    hcfg.max_velocity_jitter = 10u;
+    hcfg.lookahead_us = 10'000u;
+    hum.set_track_config(1u, hcfg);
+
+    uint64_t fire_us = 0u;
+    uint8_t vel = 0u;
+    hum.humanize_note_on(1u, 125u, 100'000u, fire_us, vel);
+    CHECK(fire_us >= 106'000u && fire_us <= 114'000u);
+    CHECK(vel >= 115u && vel <= 127u);
+
+    // 4. MidiSequencerEngine: Clock, NoteTransposer, Gate Note-Off, TrackGroup Mute/Solo
+    midi_out.init();
+    MidiSequencerEngine seq;
+    seq.init(midi_out, 480u, 120.0);
+
+    // 2 events at tick 0: Drums (track 1 = Ch 10, note 36) + Bass (track 2 = Ch 11, note 48, gate 120)
+    const std::array<RamMidiEvent, 2> pattern = {{
+        {0u, 120u, 0x99u, 36u, 100u, 1u},
+        {0u, 120u, 0x9Au, 48u, 100u, 2u}
+    }};
+    seq.set_active_section(SectionPatternView{pattern.data(), pattern.size(), 480u});
+
+    arranger::arranger::Chord g_maj{};
+    g_maj.root = 7u; // G
+    g_maj.bass = 7u;
+    g_maj.valid = true;
+    seq.set_chord(g_maj);
+
+    CHECK(seq.post_command(SequencerCommand{SequencerCommand::Type::Play, 0u, 0u}));
+
+    // Step across 1 quarter note (500,000 us at 120 BPM) in 1 ms increments
+    bool saw_start = false;
+    uint32_t clock_count = 0u;
+    bool saw_drum_on = false;
+    bool saw_bass_g3_on = false;
+    bool saw_bass_g3_off = false;
+
+    UartMidiIn rx_verify;
+    rx_verify.init();
+
+    for (uint64_t t_us = 1000u; t_us <= 500'000u; t_us += 1000u) {
+        seq.step(t_us);
+        uint8_t b = 0u;
+        while (midi_out.pop_host_tx_byte(b)) {
+            if (b == 0xFAu) saw_start = true;
+            if (b == 0xF8u) ++clock_count;
+            InboundMidiMessage decoded{};
+            if (rx_verify.feed_byte(b, decoded)) {
+                if (decoded.status == 0x99u && decoded.data1 == 36u && decoded.data2 > 0u) {
+                    saw_drum_on = true;
+                }
+                if (decoded.status == 0x9Au && decoded.data1 == 55u && decoded.data2 > 0u) {
+                    saw_bass_g3_on = true; // C3 (48) transposed to G3 (55)
+                }
+                if (decoded.status == 0x8Au && decoded.data1 == 55u) {
+                    saw_bass_g3_off = true;
+                }
+            }
+        }
+    }
+
+    CHECK(saw_start);
+    CHECK(clock_count == 24u);
+    CHECK(saw_drum_on);
+    CHECK(saw_bass_g3_on);
+    CHECK(saw_bass_g3_off);
+
+    // Test TrackGroup Mute (Drums muted -> only Bass plays) and Solo (Drums solo -> only Drums play)
+    seq.set_group_mute(TrackGroup::Drums, true);
+    CHECK(!seq.is_group_audible(TrackGroup::Drums));
+    CHECK(seq.is_group_audible(TrackGroup::Bass));
+    seq.set_group_solo(TrackGroup::Drums, true);
+    CHECK(seq.is_group_audible(TrackGroup::Drums));
+    CHECK(!seq.is_group_audible(TrackGroup::Bass));
+
+    // Stop emits 0xFC and clears playing state
+    CHECK(seq.post_command(SequencerCommand{SequencerCommand::Type::Stop, 0u, 0u}));
+    seq.step(501'000u);
+    CHECK(!seq.is_playing());
+    bool saw_stop = false;
+    uint8_t stop_b = 0u;
+    while (midi_out.pop_host_tx_byte(stop_b)) {
+        if (stop_b == 0xFCu) saw_stop = true;
+    }
+    CHECK(saw_stop);
     return 0;
 }
 
@@ -941,6 +1470,9 @@ int main() {
     if (test_ui_protocol_and_link_loopback() != 0) return 1;
     if (test_oled_framebuffer_and_ssd1309() != 0) return 1;
     if (test_sd_card_spi() != 0) return 1;
+    if (test_smf_and_yamaha_sty_parser() != 0) return 1;
+    if (test_fat32_volume_and_importer() != 0) return 1;
+    if (test_midi_uart_humanizer_and_sequencer() != 0) return 1;
 
     std::printf("All RP2350 MIDI Arranger host unit tests PASSED!\n");
     return 0;
