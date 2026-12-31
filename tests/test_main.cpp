@@ -11,6 +11,8 @@
 #include "midi/UartMidiIn.hpp"
 #include "midi/MidiSequencerEngine.hpp"
 #include "arranger/NoteTransposer.hpp"
+#include "arranger/ChordDetector.hpp"
+#include "arranger/MidiSplitRouter.hpp"
 #include "storage/Crc32.hpp"
 #include "storage/SmfWriter.hpp"
 #include "storage/SmfParser.hpp"
@@ -1456,6 +1458,117 @@ int test_midi_uart_humanizer_and_sequencer() {
     return 0;
 }
 
+int test_chord_detector_and_split_router() {
+    using namespace arranger::arranger;
+    using arranger::midi::InboundMidiMessage;
+
+    // 1. ChordDetector Fingered mode: inversions, 7ths, sus4, dim, aug, octave doubling, sustain & hold
+    ChordDetector det;
+    det.set_split_note(59u); // B3 (StyleDrive split)
+    det.set_hold_enabled(true);
+    det.set_mode(ChordRecognitionMode::Fingered);
+
+    // Stray 1-finger touch in Fingered mode does NOT trigger a chord
+    det.note_on(48u); // C3
+    CHECK(!det.current_chord().valid);
+
+    // First inversion C Major (E2=40, G2=43, C3=48) -> root=C(0), bass=E(4), Major
+    det.reset();
+    det.note_on(40u);
+    det.note_on(43u);
+    det.note_on(48u);
+    CHECK(det.current_chord().valid);
+    CHECK(det.current_chord().root == 0u);
+    CHECK(det.current_chord().bass == 4u);
+    CHECK(det.current_chord().quality == ChordQuality::Major);
+
+    char name[12]{};
+    ChordDetector::format_chord_name(det.current_chord(), name);
+    CHECK(name[0] == 'C' && name[1] == '/' && name[2] == 'E' && name[3] == '\0');
+
+    // Hold keeps chord valid after all keys released
+    det.note_off(40u);
+    det.note_off(43u);
+    det.note_off(48u);
+    CHECK(det.current_chord().valid && det.current_chord().root == 0u);
+
+    // Hold OFF clears valid flag on release
+    det.set_hold_enabled(false);
+    CHECK(!det.current_chord().valid);
+
+    // Minor 7th (A2=45, C3=48, E3=52, G3=55) -> Am7
+    det.note_on(45u);
+    det.note_on(48u);
+    det.note_on(52u);
+    det.note_on(55u);
+    CHECK(det.current_chord().valid);
+    CHECK(det.current_chord().root == 9u && det.current_chord().quality == ChordQuality::Minor7);
+    ChordDetector::format_chord_name(det.current_chord(), name);
+    CHECK(name[0] == 'A' && name[1] == 'm' && name[2] == '7' && name[3] == '\0');
+
+    // Sustain pedal holds Am7 even after releasing physical keys, then clears on pedal up (hold=OFF)
+    det.set_sustain(true);
+    det.note_off(45u);
+    det.note_off(48u);
+    det.note_off(52u);
+    det.note_off(55u);
+    CHECK(det.current_chord().valid && det.current_chord().root == 9u);
+    det.set_sustain(false);
+    CHECK(!det.current_chord().valid);
+
+    // Octave doubling: hold C2(36) + C3(48) + E2(40) + G2(43), release C3(48) -> C Major stays intact
+    det.note_on(36u);
+    det.note_on(40u);
+    det.note_on(43u);
+    det.note_on(48u);
+    det.note_off(48u);
+    CHECK(det.current_chord().valid && det.current_chord().root == 0u && det.current_chord().bass == 0u);
+    det.reset();
+
+    // Easy mode: single key G2 (43) -> G Major
+    det.set_mode(ChordRecognitionMode::Easy);
+    det.note_on(43u);
+    CHECK(det.current_chord().valid && det.current_chord().root == 7u &&
+          det.current_chord().quality == ChordQuality::Major);
+
+    // Notes above split point (C4 = 60 > B3 = 59) ignored by ChordDetector
+    det.reset();
+    det.note_on(60u);
+    CHECK(!det.current_chord().valid);
+
+    // 2. StyleDrive MidiSplitRouter: Ch 1 split at B3 (59), Sync-Start, Thru filtering & stuck-note guard
+    MidiSplitRouter router;
+    router.init(0u, 59u, true, true, ChordRecognitionMode::Fingered);
+    router.set_sync_start_armed(true);
+
+    // Note <= B3 (59) on Ch 1 -> consumed by ChordDetector (NOT forwarded to Synth)
+    auto r1 = router.route(InboundMidiMessage{0x90u, 48u, 100u, 3u}); // C3
+    CHECK(!r1.forward_thru && !r1.trigger_sync_start);
+    auto r2 = router.route(InboundMidiMessage{0x90u, 52u, 100u, 3u}); // E3 -> C Major recognized!
+    CHECK(!r2.forward_thru && r2.chord_changed && r2.trigger_sync_start);
+    CHECK(!router.sync_start_armed()); // Disarmed automatically after triggering once
+    CHECK(router.current_chord().root == 0u && router.current_chord().quality == ChordQuality::Major);
+
+    // Note > B3 (C4 = 60) on Ch 1 -> forwarded via Soft-Thru to Synth (does NOT change chord)
+    auto r3 = router.route(InboundMidiMessage{0x90u, 60u, 110u, 3u});
+    CHECK(r3.forward_thru && !r3.chord_changed);
+
+    // Live split-point change mid-note (raise split to C5 = 72 while C4 = 60 is held):
+    // Note Off for C4 MUST STILL forward to Thru so the synth never gets a stuck note!
+    router.set_split_note(72u);
+    auto r4 = router.route(InboundMidiMessage{0x80u, 60u, 0u, 3u});
+    CHECK(r4.forward_thru);
+
+    // Messages on another channel (Ch 2 = 0x91) always pass through untouched
+    auto r5 = router.route(InboundMidiMessage{0x91u, 36u, 90u, 3u});
+    CHECK(r5.forward_thru && !r5.chord_changed);
+
+    // Sustain pedal (CC 64) on Ch 1 updates ChordDetector AND passes through to Synth
+    auto r6 = router.route(InboundMidiMessage{0xB0u, 64u, 127u, 3u});
+    CHECK(r6.forward_thru);
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -1473,6 +1586,7 @@ int main() {
     if (test_smf_and_yamaha_sty_parser() != 0) return 1;
     if (test_fat32_volume_and_importer() != 0) return 1;
     if (test_midi_uart_humanizer_and_sequencer() != 0) return 1;
+    if (test_chord_detector_and_split_router() != 0) return 1;
 
     std::printf("All RP2350 MIDI Arranger host unit tests PASSED!\n");
     return 0;
