@@ -9,6 +9,10 @@
 #include "arranger/NoteTransposer.hpp"
 #include "storage/Crc32.hpp"
 #include "storage/SmfWriter.hpp"
+#include "storage/SdCardSpi.hpp"
+#include "storage/SdStyleImporter.hpp"
+#include "display/OledFramebuffer.hpp"
+#include "display/Ssd1309Driver.hpp"
 #include "input/ShiftRegisterBus.hpp"
 #include "input/EncoderBank.hpp"
 #include "input/FootswitchHandler.hpp"
@@ -555,6 +559,374 @@ int test_ui_protocol_and_link_loopback() {
     return 0;
 }
 
+int test_oled_framebuffer_and_ssd1309() {
+    using arranger::display::OledFramebuffer;
+    using arranger::display::Ssd1309Driver;
+
+    // 1. Framebuffer pixel & geometry layout tests
+    OledFramebuffer fb;
+    fb.clear(false);
+    fb.set_pixel(0u, 0u, true);
+    fb.set_pixel(0u, 7u, true);
+    fb.set_pixel(5u, 8u, true);    // page 1, bit 0
+    fb.set_pixel(127u, 63u, true); // page 7, bit 7
+    fb.set_pixel(128u, 0u, true);  // out-of-bounds ignored
+    fb.set_pixel(0u, 64u, true);   // out-of-bounds ignored
+
+    CHECK(fb.get_pixel(0u, 0u));
+    CHECK(fb.get_pixel(0u, 7u));
+    CHECK(!fb.get_pixel(0u, 1u));
+    CHECK(fb.get_pixel(5u, 8u));
+    CHECK(fb.get_pixel(127u, 63u));
+    CHECK(!fb.get_pixel(128u, 0u));
+
+    CHECK(fb.page_data(0u)[0] == 0x81u);   // bit 0 and bit 7 set
+    CHECK(fb.page_data(1u)[5] == 0x01u);   // bit 0 set
+    CHECK(fb.page_data(7u)[127] == 0x80u); // bit 7 set
+    CHECK(fb.page_data(8u) == nullptr);
+
+    fb.clear(false);
+    fb.draw_rect(10u, 10u, 4u, 3u, true);
+    CHECK(fb.get_pixel(10u, 10u) && fb.get_pixel(13u, 10u));
+    CHECK(fb.get_pixel(10u, 12u) && fb.get_pixel(13u, 12u));
+    CHECK(!fb.get_pixel(11u, 11u)); // hollow interior
+
+    fb.fill_rect(126u, 62u, 10u, 10u, true); // clips cleanly at right/bottom edges
+    CHECK(fb.get_pixel(126u, 62u) && fb.get_pixel(127u, 63u));
+
+    // 2. SSD1309 init sequence (no SSD1306-only 0x8D charge pump)
+    Ssd1309Driver oled;
+    oled.init(0xA0u);
+    CHECK(oled.bus().is_initialized());
+    CHECK(oled.bus().reset_count() == 1u);
+    CHECK(oled.is_display_on());
+    CHECK(oled.contrast() == 0xA0u);
+    CHECK(oled.bus().cmd_count() == 25u);
+
+    const auto& init_cmds = oled.bus().cmd_log();
+    CHECK(init_cmds[0] == 0xFDu && init_cmds[1] == 0x12u); // unlock
+    CHECK(init_cmds[2] == 0xAEu);                          // display off during init
+    CHECK(init_cmds[24] == 0xAFu);                         // display on at end
+    for (std::size_t i = 0; i < oled.bus().cmd_count(); ++i) {
+        CHECK(init_cmds[i] != 0x8Du); // SSD1309 has no internal charge pump
+    }
+
+    // 3. Runtime commands: contrast, screensaver, invert, flip
+    oled.bus().clear_trace();
+    oled.set_contrast(0x55u);
+    oled.set_display_on(false);
+    oled.set_inverted(true);
+    oled.set_flipped(true);
+    CHECK(oled.contrast() == 0x55u);
+    CHECK(!oled.is_display_on());
+    CHECK(oled.is_inverted());
+    CHECK(oled.is_flipped());
+    CHECK(oled.bus().cmd_count() == 6u);
+    CHECK(oled.bus().cmd_log()[0] == 0x81u && oled.bus().cmd_log()[1] == 0x55u);
+    CHECK(oled.bus().cmd_log()[2] == 0xAEu);
+    CHECK(oled.bus().cmd_log()[3] == 0xA7u);
+    CHECK(oled.bus().cmd_log()[4] == 0xA0u && oled.bus().cmd_log()[5] == 0xC0u);
+
+    // 4. Full 8-page framebuffer flush (1024 bytes)
+    oled.bus().clear_trace();
+    oled.flush(fb);
+    CHECK(oled.bus().cmd_count() == 24u); // 8 pages * 3 page/column command bytes
+    CHECK(oled.bus().cmd_log()[0] == 0xB0u && oled.bus().cmd_log()[1] == 0x00u && oled.bus().cmd_log()[2] == 0x10u);
+    CHECK(oled.bus().cmd_log()[21] == 0xB7u);
+    CHECK(oled.bus().data_count() == OledFramebuffer::kBufferBytes);
+    for (std::size_t i = 0; i < OledFramebuffer::kBufferBytes; ++i) {
+        CHECK(oled.bus().data_log()[i] == fb.data()[i]);
+    }
+    return 0;
+}
+
+struct MockSdCard {
+    static constexpr std::size_t kSectorCount = 4u;
+
+    bool is_sdhc = true;
+    uint32_t acmd41_busy_polls = 2u;
+    bool app_cmd_next = false;
+    bool saw_cmd16_512 = false;
+    uint32_t last_read_addr = 0xFFFF'FFFFu;
+    uint32_t last_write_addr = 0xFFFF'FFFFu;
+
+    std::array<std::array<uint8_t, 512>, kSectorCount> sectors{};
+
+    enum class RxMode : uint8_t { Idle, CmdArgs, SendResp, WriteWaitToken, WriteData, WriteCrc, WriteDataResp, WriteBusy };
+    RxMode mode = RxMode::Idle;
+    std::array<uint8_t, 6> cmd_buf{};
+    std::size_t cmd_pos = 0u;
+
+    std::array<uint8_t, 520> resp_buf{};
+    std::size_t resp_len = 0u;
+    std::size_t resp_pos = 0u;
+    bool enter_write_after_resp = false;
+
+    uint32_t active_sector = 0u;
+    std::size_t write_pos = 0u;
+    std::size_t write_crc_left = 0u;
+    std::size_t busy_bytes_left = 0u;
+
+    void queue_resp(const uint8_t* data, std::size_t len) noexcept {
+        for (std::size_t i = 0; i < len; ++i) {
+            resp_buf[i] = data[i];
+        }
+        resp_len = len;
+        resp_pos = 0u;
+        mode = RxMode::SendResp;
+    }
+
+    uint8_t transfer(uint8_t tx, bool cs_low) noexcept {
+        if (!cs_low) {
+            mode = RxMode::Idle;
+            cmd_pos = 0u;
+            return 0xFFu;
+        }
+
+        if (mode == RxMode::SendResp) {
+            const uint8_t out = resp_buf[resp_pos++];
+            if (resp_pos >= resp_len) {
+                mode = enter_write_after_resp ? RxMode::WriteWaitToken : RxMode::Idle;
+                enter_write_after_resp = false;
+            }
+            return out;
+        }
+
+        if (mode == RxMode::WriteWaitToken) {
+            if (tx == 0xFEu) {
+                mode = RxMode::WriteData;
+                write_pos = 0u;
+            }
+            return 0xFFu;
+        }
+
+        if (mode == RxMode::WriteData) {
+            if (active_sector < kSectorCount) {
+                sectors[active_sector][write_pos] = tx;
+            }
+            ++write_pos;
+            if (write_pos >= 512u) {
+                mode = RxMode::WriteCrc;
+                write_crc_left = 2u;
+            }
+            return 0xFFu;
+        }
+
+        if (mode == RxMode::WriteCrc) {
+            --write_crc_left;
+            if (write_crc_left == 0u) {
+                mode = RxMode::WriteDataResp;
+            }
+            return 0xFFu;
+        }
+
+        if (mode == RxMode::WriteDataResp) {
+            mode = RxMode::WriteBusy;
+            busy_bytes_left = 3u;
+            return 0xE5u; // Data accepted (low 5 bits == 0x05)
+        }
+
+        if (mode == RxMode::WriteBusy) {
+            if (busy_bytes_left > 0u) {
+                --busy_bytes_left;
+                return 0x00u; // Card busy
+            }
+            mode = RxMode::Idle;
+            return 0xFFu;
+        }
+
+        if (mode == RxMode::Idle) {
+            if ((tx & 0xC0u) == 0x40u) {
+                cmd_buf[0] = tx;
+                cmd_pos = 1u;
+                mode = RxMode::CmdArgs;
+            }
+            return 0xFFu;
+        }
+
+        // RxMode::CmdArgs
+        cmd_buf[cmd_pos++] = tx;
+        if (cmd_pos < 6u) {
+            return 0xFFu;
+        }
+
+        const uint8_t cmd = static_cast<uint8_t>(cmd_buf[0] & 0x3Fu);
+        const uint32_t arg =
+            (static_cast<uint32_t>(cmd_buf[1]) << 24u) |
+            (static_cast<uint32_t>(cmd_buf[2]) << 16u) |
+            (static_cast<uint32_t>(cmd_buf[3]) << 8u) |
+            static_cast<uint32_t>(cmd_buf[4]);
+        mode = RxMode::Idle;
+        cmd_pos = 0u;
+
+        if (app_cmd_next && cmd == 41u) {
+            app_cmd_next = false;
+            const uint8_t r1 = (acmd41_busy_polls > 0u) ? (--acmd41_busy_polls, 0x01u) : 0x00u;
+            const uint8_t resp[2] = {0xFFu, r1};
+            queue_resp(resp, 2u);
+            return 0xFFu;
+        }
+        app_cmd_next = false;
+
+        switch (cmd) {
+            case 0u: { // CMD0
+                const uint8_t resp[2] = {0xFFu, 0x01u};
+                queue_resp(resp, 2u);
+                break;
+            }
+            case 8u: { // CMD8 -> R7
+                const uint8_t resp[6] = {
+                    0xFFu, 0x01u, 0x00u, 0x00u,
+                    static_cast<uint8_t>((arg >> 8u) & 0x0Fu),
+                    static_cast<uint8_t>(arg & 0xFFu)
+                };
+                queue_resp(resp, 6u);
+                break;
+            }
+            case 55u: { // CMD55
+                app_cmd_next = true;
+                const uint8_t resp[1] = {0x01u};
+                queue_resp(resp, 1u);
+                break;
+            }
+            case 58u: { // CMD58 -> R3 OCR
+                const uint8_t ccs = is_sdhc ? 0xC0u : 0x80u;
+                const uint8_t resp[5] = {0x00u, ccs, 0xFFu, 0x80u, 0x00u};
+                queue_resp(resp, 5u);
+                break;
+            }
+            case 16u: { // CMD16
+                if (arg == 512u) {
+                    saw_cmd16_512 = true;
+                }
+                const uint8_t resp[1] = {0x00u};
+                queue_resp(resp, 1u);
+                break;
+            }
+            case 17u: { // CMD17 read single block
+                last_read_addr = arg;
+                const uint32_t lba = is_sdhc ? arg : (arg / 512u);
+                resp_buf[0] = 0x00u; // R1 OK
+                resp_buf[1] = 0xFFu; // 1 idle byte before data token
+                resp_buf[2] = 0xFEu; // Start block token
+                for (std::size_t i = 0; i < 512u; ++i) {
+                    resp_buf[3u + i] = (lba < kSectorCount) ? sectors[lba][i] : 0x00u;
+                }
+                resp_buf[515] = 0xAAu; // dummy CRC16
+                resp_buf[516] = 0x55u;
+                resp_len = 517u;
+                resp_pos = 0u;
+                mode = RxMode::SendResp;
+                break;
+            }
+            case 24u: { // CMD24 write single block
+                last_write_addr = arg;
+                active_sector = is_sdhc ? arg : (arg / 512u);
+                const uint8_t resp[2] = {0xFFu, 0x00u};
+                queue_resp(resp, 2u);
+                enter_write_after_resp = true;
+                break;
+            }
+            default: {
+                const uint8_t resp[1] = {0x04u}; // Illegal command
+                queue_resp(resp, 1u);
+                break;
+            }
+        }
+        return 0xFFu;
+    }
+
+    static uint8_t thunk(uint8_t tx, bool cs_low, void* ctx) {
+        return static_cast<MockSdCard*>(ctx)->transfer(tx, cs_low);
+    }
+};
+
+int test_sd_card_spi() {
+    using arranger::config::BoardConfig;
+    using arranger::storage::SdCardSpi;
+    using arranger::storage::SdCardType;
+    using arranger::storage::SdResult;
+    using arranger::storage::SdStyleImporter;
+
+    // 1. Verify SD specification CRC-7 command packets
+    const auto cmd0 = SdCardSpi::make_command_packet(SdCardSpi::kCmd0GoIdleState, 0u);
+    CHECK(cmd0[0] == 0x40u && cmd0[5] == 0x95u);
+    const auto cmd8 = SdCardSpi::make_command_packet(SdCardSpi::kCmd8SendIfCond, 0x0000'01AAu);
+    CHECK(cmd8[0] == 0x48u && cmd8[3] == 0x01u && cmd8[4] == 0xAAu && cmd8[5] == 0x87u);
+
+    // 2. Card-absent rejection
+    SdCardSpi sd;
+    sd.init_bus();
+    CHECK(sd.is_bus_initialized());
+    sd.set_mock_card_present(false);
+    CHECK(sd.initialize_card() == SdResult::NoCard);
+
+    // 3. SDHC (block-addressed) init + 400 kHz -> 12 MHz ramp + sector write/read round-trip
+    MockSdCard mock_sdhc{};
+    mock_sdhc.is_sdhc = true;
+    sd.set_mock_transport(&MockSdCard::thunk, &mock_sdhc);
+    sd.set_mock_card_present(true);
+
+    CHECK(sd.initialize_card() == SdResult::Ok);
+    CHECK(sd.is_initialized());
+    CHECK(sd.card_type() == SdCardType::SdV2Block);
+    CHECK(sd.current_baud_hz() == BoardConfig::Mainboard::kSdRunBaudHz);
+
+    std::array<uint8_t, 512> tx_sector{};
+    std::array<uint8_t, 512> rx_sector{};
+    for (std::size_t i = 0; i < tx_sector.size(); ++i) {
+        tx_sector[i] = static_cast<uint8_t>((i * 3u + 17u) & 0xFFu);
+    }
+
+    CHECK(sd.write_sector(2u, tx_sector.data()) == SdResult::Ok);
+    CHECK(mock_sdhc.last_write_addr == 2u); // Block addressing: addr == LBA
+    CHECK(sd.read_sector(2u, rx_sector.data()) == SdResult::Ok);
+    CHECK(mock_sdhc.last_read_addr == 2u);
+    CHECK(rx_sector == tx_sector);
+    CHECK(sd.sync() == SdResult::Ok);
+
+    // Multi-sector write + read across LBA 0 and LBA 1
+    std::array<uint8_t, 1024> multi_tx{};
+    std::array<uint8_t, 1024> multi_rx{};
+    for (std::size_t i = 0; i < multi_tx.size(); ++i) {
+        multi_tx[i] = static_cast<uint8_t>((i ^ 0x5Au) & 0xFFu);
+    }
+    CHECK(sd.write_sectors(0u, multi_tx.data(), 2u) == SdResult::Ok);
+    CHECK(sd.read_sectors(0u, multi_rx.data(), 2u) == SdResult::Ok);
+    CHECK(multi_rx == multi_tx);
+
+    // 4. SDSC v2 (byte-addressed): verifies CMD16(512) and addr = LBA * 512
+    MockSdCard mock_sdsc{};
+    mock_sdsc.is_sdhc = false;
+    sd.deinitialize_card();
+    CHECK(!sd.is_initialized());
+    CHECK(sd.current_baud_hz() == BoardConfig::Mainboard::kSdInitBaudHz);
+
+    sd.set_mock_transport(&MockSdCard::thunk, &mock_sdsc);
+    CHECK(sd.initialize_card() == SdResult::Ok);
+    CHECK(sd.card_type() == SdCardType::SdV2Byte);
+    CHECK(mock_sdsc.saw_cmd16_512);
+
+    CHECK(sd.write_sector(1u, tx_sector.data()) == SdResult::Ok);
+    CHECK(mock_sdsc.last_write_addr == 512u); // Byte addressing: addr == LBA * 512
+    CHECK(sd.read_sector(1u, rx_sector.data()) == SdResult::Ok);
+    CHECK(mock_sdsc.last_read_addr == 512u);
+    CHECK(rx_sector == tx_sector);
+
+    // 5. SdStyleImporter mount/unmount lifecycle
+    SdStyleImporter importer;
+    importer.init();
+    MockSdCard mock_imp{};
+    importer.sd_card().set_mock_transport(&MockSdCard::thunk, &mock_imp);
+    importer.sd_card().set_mock_card_present(true);
+    CHECK(importer.is_card_present());
+    CHECK(importer.mount());
+    CHECK(importer.is_mounted());
+    importer.unmount();
+    CHECK(!importer.is_mounted());
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -567,6 +939,8 @@ int main() {
     if (test_footswitch_handler() != 0) return 1;
     if (test_panel_button_handler() != 0) return 1;
     if (test_ui_protocol_and_link_loopback() != 0) return 1;
+    if (test_oled_framebuffer_and_ssd1309() != 0) return 1;
+    if (test_sd_card_spi() != 0) return 1;
 
     std::printf("All RP2350 MIDI Arranger host unit tests PASSED!\n");
     return 0;
