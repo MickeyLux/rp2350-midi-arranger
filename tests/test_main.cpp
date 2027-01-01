@@ -22,6 +22,9 @@
 #include "storage/SdStyleImporter.hpp"
 #include "display/OledFramebuffer.hpp"
 #include "display/Ssd1309Driver.hpp"
+#include "display/BitmapFont5x7.hpp"
+#include "display/BitmapFontLarge14.hpp"
+#include "display/UiRenderer.hpp"
 #include "input/ShiftRegisterBus.hpp"
 #include "input/EncoderBank.hpp"
 #include "input/FootswitchHandler.hpp"
@@ -1569,6 +1572,103 @@ int test_chord_detector_and_split_router() {
     return 0;
 }
 
+int test_bitmap_font_and_ui_renderer() {
+    using namespace arranger::display;
+    using namespace arranger::arranger;
+
+    auto count_lit_pixels = [](const OledFramebuffer& fb, uint8_t x0, uint8_t y0, uint8_t x1, uint8_t y1) {
+        uint32_t count = 0u;
+        for (uint8_t y = y0; y <= y1; ++y) {
+            for (uint8_t x = x0; x <= x1; ++x) {
+                if (fb.get_pixel(x, y)) {
+                    ++count;
+                }
+            }
+        }
+        return count;
+    };
+
+    // 1. BitmapFont5x7 & native BitmapFontLarge14 measurements and rendering
+    CHECK(BitmapFont5x7::measure_width_1x("BPM") == 17u);
+    // Tabular 9px digits: "128" == "000" == 9 + 2 + 9 + 2 + 9 = 31 px
+    CHECK(BitmapFontLarge14::measure_width("128") == 31u);
+    CHECK(BitmapFontLarge14::measure_width("000") == 31u);
+    // Proportional chord width: "Cmaj7" fits cleanly in left chord zone (< 74 px)
+    CHECK(BitmapFontLarge14::measure_width("Cmaj7") == 49u);
+
+    OledFramebuffer fb;
+    fb.clear(false);
+    BitmapFontLarge14::draw_text(fb, 0u, 0u, "j");
+    // Verify true descender on native 14px 'j' reaches row 13
+    CHECK(fb.get_pixel(0u, 13u));
+
+    // Verify right-edge clipping in BitmapFontLarge14
+    fb.clear(false);
+    BitmapFontLarge14::draw_text(fb, 60u, 0u, "Cmaj7", true, 8u, 76u);
+    CHECK(count_lit_pixels(fb, 76u, 0u, 127u, 13u) == 0u);
+
+    // 2. MainLive screen: 2x Chord, 2x BPM + small "BPM", Humanizer ON vs OFF checkbox, 5 track bars
+    UiRenderer renderer;
+    UiViewState state{};
+    state.screen = UiScreen::MainLive;
+    state.bpm = 128u;
+    state.playing = true;
+    state.beat_index = 1u;
+    state.hold_enabled = true;
+    state.sd_mounted = true;
+    state.current_chord = Chord{0u, 0u, ChordQuality::Major7, true}; // Cmaj7
+    state.groups[0].level_pct = 120u;
+    state.groups[1].muted = true;
+    state.groups[4].soloed = true;
+
+    // Humanizer OFF -> hollow 5x5 checkbox at (101..105, 29..33): center pixel (103, 31) is OFF
+    state.humanizer_enabled = false;
+    renderer.render(fb, state);
+    CHECK(fb.get_pixel(101u, 29u));
+    CHECK(!fb.get_pixel(103u, 31u));
+    // Large 2x BPM region (x = 79..126, y = 11..24) and small "BPM" below (x = 80..97, y = 28..34)
+    CHECK(count_lit_pixels(fb, 79u, 11u, 126u, 24u) > 60u);
+    CHECK(count_lit_pixels(fb, 80u, 28u, 97u, 34u) > 20u);
+    // Large 2x Chord region (x = 2..74, y = 11..24)
+    CHECK(count_lit_pixels(fb, 2u, 11u, 74u, 24u) > 80u);
+
+    // Humanizer ON -> filled 5x5 checkbox at (101..105, 29..33): center pixel (103, 31) is ON
+    state.humanizer_enabled = true;
+    renderer.render(fb, state);
+    CHECK(fb.get_pixel(103u, 31u));
+
+    // 3. SongArranger screen with Guitar Solo badge
+    state.screen = UiScreen::SongArranger;
+    state.next_chord = Chord{7u, 7u, ChordQuality::Seventh, true}; // G7
+    state.guitar_solo_active = true;
+    renderer.render(fb, state);
+    CHECK(fb.get_pixel(47u, 27u)); // Inverted SOLO badge border lit
+
+    // 4. Scrollable Menu screen (7 items, selection scrolled to index 6)
+    state.screen = UiScreen::Menu;
+    state.menu_count = 7u;
+    state.menu_selected = 6u;
+    for (std::size_t i = 0u; i < state.menu_count; ++i) {
+        state.menu_items[i].label[0] = 'I';
+        state.menu_items[i].label[1] = static_cast<char>('1' + i);
+        state.menu_items[i].label[2] = '\0';
+        state.menu_items[i].value[0] = 'O';
+        state.menu_items[i].value[1] = 'N';
+        state.menu_items[i].value[2] = '\0';
+    }
+    renderer.render(fb, state);
+    // Bottom visible row (row 4 @ y = 50..58) is selected -> inverted background at x = 0, y = 50
+    CHECK(fb.get_pixel(0u, 50u));
+
+    // 5. Progress dialog screen (50%)
+    state.screen = UiScreen::Progress;
+    state.progress_pct = 50u;
+    renderer.render(fb, state);
+    CHECK(fb.get_pixel(12u, 44u));   // Left half of progress bar filled
+    CHECK(!fb.get_pixel(110u, 44u)); // Right half of progress bar unfilled
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -1587,6 +1687,7 @@ int main() {
     if (test_fat32_volume_and_importer() != 0) return 1;
     if (test_midi_uart_humanizer_and_sequencer() != 0) return 1;
     if (test_chord_detector_and_split_router() != 0) return 1;
+    if (test_bitmap_font_and_ui_renderer() != 0) return 1;
 
     std::printf("All RP2350 MIDI Arranger host unit tests PASSED!\n");
     return 0;
